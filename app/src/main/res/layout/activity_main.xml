@@ -29,7 +29,7 @@
         app:layout_constraintHorizontal_bias="0.0"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
-        app:layout_constraintVertical_bias="1.0" />
+        app:layout_constraintVertical_bias="0.0" />
 
     <ImageView
         android:id="@+id/imgBatSoc"
@@ -203,7 +203,7 @@
         app:layout_constraintTop_toBottomOf="@+id/invisibleZone1" />
 
     <TextView
-        android:id="@+id/txtBATP"
+        android:id="@+id/txtBAT"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="212dp"
@@ -283,25 +283,53 @@
         app:layout_constraintStart_toStartOf="@id/guideline_center"
         app:layout_constraintTop_toTopOf="@+id/guideline_top_50" />
 
-    <androidx.appcompat.widget.SwitchCompat
-        android:id="@+id/switchGeyser1"
-        android:layout_width="154dp"
-        android:layout_height="42dp"
-        android:layout_marginTop="228dp"
-        android:layout_marginEnd="8dp"
-        android:text="Geyser 1"
-        app:layout_constraintEnd_toStartOf="@+id/switchGeyser2"
+    <ImageView
+        android:id="@+id/imgGeyser1Led"
+        android:layout_width="18dp"
+        android:layout_height="18dp"
+        android:layout_marginStart="224dp"
+        android:layout_marginTop="224dp"
+        android:contentDescription="Geyser 1 status"
+        android:src="@drawable/led_white"
+        app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="@+id/guideline_top_50" />
 
-    <androidx.appcompat.widget.SwitchCompat
-        android:id="@+id/switchGeyser2"
-        android:layout_width="165dp"
-        android:layout_height="43dp"
-        android:layout_marginTop="228dp"
-        android:layout_marginEnd="8dp"
-        android:text="Geyser 2"
-        app:layout_constraintEnd_toEndOf="parent"
+    <TextView
+        android:id="@+id/txtGeyser1Status"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:text="Geyser 1 OFF"
+        android:textColor="#3F51B5"
+        android:textSize="14sp"
+        android:textStyle="bold"
+        app:layout_constraintBottom_toBottomOf="@+id/imgGeyser1Led"
+        app:layout_constraintStart_toEndOf="@+id/imgGeyser1Led"
+        app:layout_constraintTop_toTopOf="@+id/imgGeyser1Led" />
+
+    <ImageView
+        android:id="@+id/imgGeyser2Led"
+        android:layout_width="18dp"
+        android:layout_height="18dp"
+        android:layout_marginStart="224dp"
+        android:layout_marginTop="244dp"
+        android:contentDescription="Geyser 2 status"
+        android:src="@drawable/led_white"
+        app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="@+id/guideline_top_50" />
+
+    <TextView
+        android:id="@+id/txtGeyser2Status"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:text="Geyser 2 OFF"
+        android:textColor="#3F51B5"
+        android:textSize="14sp"
+        android:textStyle="bold"
+        app:layout_constraintBottom_toBottomOf="@+id/imgGeyser2Led"
+        app:layout_constraintStart_toEndOf="@+id/imgGeyser2Led"
+        app:layout_constraintTop_toTopOf="@+id/imgGeyser2Led" />
 
     <TextView
         android:id="@+id/txtDebug"
@@ -318,5 +346,18 @@
 
     <!-- Progress bar to animate the SOC -->
 
+    <ProgressBar
+        android:id="@+id/cacheProgressBar"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="357dp"
+        android:layout_height="6dp"
+        android:layout_marginTop="2dp"
+        android:max="100"
+        android:progress="0"
+        android:visibility="gone"
+        android:indeterminate="true"
+        app:layout_constraintStart_toStartOf="@id/txtDebug"
+        app:layout_constraintEnd_toEndOf="@id/txtDebug"
+        app:layout_constraintTop_toBottomOf="@id/txtDebug" /> app:layout_constraintEnd_toEndOf="parent" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

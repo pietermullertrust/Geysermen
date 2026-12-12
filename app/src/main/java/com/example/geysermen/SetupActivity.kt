@@ -19,8 +19,63 @@ import java.net.Socket
 
 class SetupActivity : AppCompatActivity() {
 
+    // Temperature alarm controls - 2026-08-10 FIX
+
     private lateinit var btnDiscover: Button
     private lateinit var deviceContainer: LinearLayout
+    private lateinit var switchGeyser1Alarm: Switch
+    private lateinit var editGeyser1AlarmTemp: EditText
+    private lateinit var switchGeyser2Alarm: Switch
+    private lateinit var editGeyser2AlarmTemp: EditText
+    private lateinit var btnSaveTemperatureAlarms: Button
+    private var latestStatus: String = ""
+
+    private val powerWidgets = ArrayList<Pair<DeviceEntry, Switch>>()
+    @Volatile private var statusPollingActive = false
+    private val statusHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var statusPollGeneration = 0
+    private val statusPoll = object : Runnable {
+        override fun run() {
+            if (!statusPollingActive) return
+            val generation = statusPollGeneration
+            Thread {
+                val status = readMasterStatus()
+                runOnUiThread {
+                    if (statusPollingActive && generation == statusPollGeneration) {
+                        if (status.startsWith("STATUS|") && status != latestStatus) {
+                            latestStatus = status
+                            for ((device, widget) in powerWidgets) {
+                                widget.setOnCheckedChangeListener(null)
+                                val on = deviceIsOn(device)
+                                widget.isChecked = on
+                                widget.text = if (on) "ON" else "OFF"
+                                widget.setOnCheckedChangeListener { _, checked ->
+                                    sendDeviceCommand(device, checked, widget)
+                                }
+                            }
+                        }
+                        statusHandler.postDelayed(this, 5000)
+                    }
+                }
+            }.start()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        statusPollingActive = true
+        statusPollGeneration++
+        statusHandler.post(statusPoll)
+    }
+
+    override fun onPause() {
+        statusPollingActive = false
+        statusPollGeneration++
+        statusHandler.removeCallbacks(statusPoll)
+        super.onPause()
+    }
+
+    private val alarmPrefsName = "geyser_temperature_alarms"
 
     data class DeviceEntry(
         val type: String,
@@ -48,6 +103,7 @@ class SetupActivity : AppCompatActivity() {
 
     private val savedDevices = ArrayList<DeviceEntry>()
     private val newDevices = ArrayList<DiscoveredDevice>()
+    private val localMasterIp = "192.168.0.23"
     private val remoteMasterIp = "154.66.153.194"
     private val useRemoteMaster = true
     private var masterIp: String = ""
@@ -59,6 +115,17 @@ class SetupActivity : AppCompatActivity() {
         btnDiscover = findViewById(R.id.btnDiscover)
 
         deviceContainer = findViewById(R.id.deviceContainer)
+        switchGeyser1Alarm = findViewById(R.id.switchGeyser1Alarm)
+        editGeyser1AlarmTemp = findViewById(R.id.editGeyser1AlarmTemp)
+        switchGeyser2Alarm = findViewById(R.id.switchGeyser2Alarm)
+        editGeyser2AlarmTemp = findViewById(R.id.editGeyser2AlarmTemp)
+        btnSaveTemperatureAlarms = findViewById(R.id.btnSaveTemperatureAlarms)
+
+        loadTemperatureAlarmSettings()
+
+        btnSaveTemperatureAlarms.setOnClickListener {
+            saveTemperatureAlarmSettings()
+        }
 
         btnDiscover.text = "DISCOVER NEW DEVICES"
 
@@ -69,10 +136,84 @@ class SetupActivity : AppCompatActivity() {
         loadCurrentDevices()
     }
 
+
+    private fun loadTemperatureAlarmSettings() {
+        val prefs = getSharedPreferences(alarmPrefsName, MODE_PRIVATE)
+
+        switchGeyser1Alarm.isChecked =
+            prefs.getBoolean("geyser1_alarm_enabled", false)
+        switchGeyser2Alarm.isChecked =
+            prefs.getBoolean("geyser2_alarm_enabled", false)
+
+        editGeyser1AlarmTemp.setText(
+            formatAlarmTemp(prefs.getFloat("geyser1_alarm_temp", 55.0f))
+        )
+        editGeyser2AlarmTemp.setText(
+            formatAlarmTemp(prefs.getFloat("geyser2_alarm_temp", 55.0f))
+        )
+    }
+
+    private fun saveTemperatureAlarmSettings() {
+        val temp1 = editGeyser1AlarmTemp.text.toString().trim().toFloatOrNull()
+        val temp2 = editGeyser2AlarmTemp.text.toString().trim().toFloatOrNull()
+
+        if (temp1 == null || temp1 !in 30.0f..80.0f) {
+            editGeyser1AlarmTemp.error = "Enter a temperature from 30 to 80 °C"
+            editGeyser1AlarmTemp.requestFocus()
+            return
+        }
+
+        if (temp2 == null || temp2 !in 30.0f..80.0f) {
+            editGeyser2AlarmTemp.error = "Enter a temperature from 30 to 80 °C"
+            editGeyser2AlarmTemp.requestFocus()
+            return
+        }
+
+        getSharedPreferences(alarmPrefsName, MODE_PRIVATE)
+            .edit()
+            .putBoolean("geyser1_alarm_enabled", switchGeyser1Alarm.isChecked)
+            .putFloat("geyser1_alarm_temp", temp1)
+            .putBoolean("geyser2_alarm_enabled", switchGeyser2Alarm.isChecked)
+            .putFloat("geyser2_alarm_temp", temp2)
+            .apply()
+
+        Toast.makeText(
+            this,
+            "Temperature alarm settings saved",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun formatAlarmTemp(value: Float): String {
+        return if (value % 1.0f == 0.0f) {
+            value.toInt().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.1f", value)
+        }
+    }
+
     private fun isEmulator(): Boolean {
         return android.os.Build.FINGERPRINT.contains("generic") ||
                 android.os.Build.MODEL.contains("Emulator") ||
                 android.os.Build.MODEL.contains("Android SDK")
+    }
+
+    // Prefer the TP-Link LAN endpoint; retain remote access when away.
+    // Called on the existing background threads.
+    private fun selectMasterIp(): String {
+        val localReachable = try {
+            Socket().use { socket ->
+                socket.soTimeout = 1500
+                socket.connect(java.net.InetSocketAddress(localMasterIp, 9000), 1500)
+                val out = PrintWriter(socket.getOutputStream(), true)
+                out.println("STATUS")
+                val reply = socket.getInputStream().bufferedReader().readLine().orEmpty()
+                reply.trim().startsWith("STATUS|")
+            }
+        } catch (_: Exception) {
+            false
+        }
+        return if (localReachable) localMasterIp else remoteMasterIp
     }
 
     private fun emulatorMasterDevice(): ArrayList<DiscoveredDevice> {
@@ -80,7 +221,7 @@ class SetupActivity : AppCompatActivity() {
 
         list.add(
             DiscoveredDevice(
-                ip = "10.0.0.23",
+                ip = localMasterIp,
                 type = "ESP32",
                 name = "UNKNOWN",
                 port = 9000,
@@ -101,12 +242,14 @@ class SetupActivity : AppCompatActivity() {
 
                 if (useRemoteMaster) {
 
-                    masterIp = remoteMasterIp
+                    masterIp = selectMasterIp()
 
                     val json =
                         readDevicesFile(masterIp)
 
                     parseSavedDevices(json)
+
+                    latestStatus = readMasterStatus()
 
                     runOnUiThread {
                         renderCurrentDevices()
@@ -121,7 +264,7 @@ class SetupActivity : AppCompatActivity() {
                 if (isEmulator()) {
                     discovered.add(
                         DiscoveredDevice(
-                            ip = "10.0.0.23",
+                            ip = localMasterIp,
                             type = "ESP32",
                             name = "UNKNOWN",
                             port = 9000,
@@ -153,6 +296,8 @@ class SetupActivity : AppCompatActivity() {
 
                 parseSavedDevices(json)
 
+                latestStatus = readMasterStatus()
+
                 runOnUiThread {
                     renderCurrentDevices()
                 }
@@ -168,67 +313,60 @@ class SetupActivity : AppCompatActivity() {
     private fun discoverNewDevices() {
 
         deviceContainer.removeAllViews()
-
-        showText(
-            "Discovering new devices..."
-        )
+        showText("Discovering new devices...")
 
         Thread {
-
             try {
 
-                val discovered =
-                    ArrayList<DiscoveredDevice>()
+                val discovered = ArrayList<DiscoveredDevice>()
 
-                val esp =
-                    if (isEmulator()) {
-                        emulatorMasterDevice()
-                    } else {
-                        udpDiscover()
-                    }
+                if (useRemoteMaster) {
 
-                discovered.addAll(
-                    esp
-                )
+                    masterIp = selectMasterIp()
 
-                val master =
-                    esp.firstOrNull {
-
-                        it.type.equals(
-                            "ESP32",
-                            true
-                        )
-                    }
-
-                if (
-                    master != null
-                ) {
-
-                    masterIp =
-                        master.ip
+                    discovered.addAll(
+                        discoverEspDevicesFromMaster()
+                    )
 
                     discovered.addAll(
                         discoverTuyaDevices()
                     )
+
+                } else {
+
+                    val esp =
+                        if (isEmulator()) {
+                            emulatorMasterDevice()
+                        } else {
+                            udpDiscover()
+                        }
+
+                    discovered.addAll(esp)
+
+                    val master =
+                        esp.firstOrNull {
+                            it.type.equals("ESP32", true)
+                        }
+
+                    if (master != null) {
+                        masterIp = master.ip
+                        discovered.addAll(discoverTuyaDevices())
+                    }
                 }
 
                 val savedKeys =
                     savedDevices.map {
-
                         deviceKey(
                             it.type,
                             it.ip,
                             it.port,
                             it.deviceId
                         )
-
                     }.toSet()
 
                 newDevices.clear()
 
-                for (
-                d in discovered
-                ) {
+                for (d in discovered) {
 
                     val key =
                         deviceKey(
@@ -238,35 +376,21 @@ class SetupActivity : AppCompatActivity() {
                             d.deviceId
                         )
 
-                    if (
-                        !savedKeys.contains(
-                            key
-                        )
-                    ) {
-
-                        newDevices.add(
-                            d
-                        )
+                    if (!savedKeys.contains(key)) {
+                        newDevices.add(d)
                     }
                 }
 
                 runOnUiThread {
-
                     renderNewDevices()
                 }
 
-            } catch (
-                e: Exception
-            ) {
+            } catch (e: Exception) {
 
                 runOnUiThread {
-
-                    showText(
-                        "Discovery failed: ${e.message}"
-                    )
+                    showText("Discovery failed: ${e.message}")
                 }
             }
-
         }.start()
     }
 
@@ -301,14 +425,24 @@ class SetupActivity : AppCompatActivity() {
 
             val message = "GEYSERMAN_DISCOVER".toByteArray()
 
-            val packet = DatagramPacket(
-                message,
-                message.size,
+            val targets = listOf(
                 broadcastAddress,
-                10200
+                InetAddress.getByName("255.255.255.255"),
+                InetAddress.getByName("192.168.0.255")
             )
 
-            socket.send(packet)
+            for (addr in targets) {
+                android.util.Log.i("UDP_DISC_TX", "Sending discovery to ${addr.hostAddress}:10200")
+
+                val packet = DatagramPacket(
+                    message,
+                    message.size,
+                    addr,
+                    10200
+                )
+
+                socket.send(packet)
+            }
 
             val buffer = ByteArray(1024)
             val start = System.currentTimeMillis()
@@ -362,6 +496,80 @@ class SetupActivity : AppCompatActivity() {
         }
 
         return found
+    }
+
+    private fun discoverEspDevicesFromMaster(): ArrayList<DiscoveredDevice> {
+
+        val devices = ArrayList<DiscoveredDevice>()
+
+        if (masterIp.isEmpty())
+            return devices
+
+        try {
+            val socket = Socket(masterIp, 9000)
+
+            val out = PrintWriter(socket.getOutputStream(), true)
+            val input = BufferedReader(InputStreamReader(socket.inputStream))
+
+            val cmd = "GET_ESP_DISCOVERED"
+
+            android.util.Log.i("ESP_DISC_TX", "Sending=[$cmd]")
+
+            out.println(cmd)
+            out.flush()
+
+            val builder = StringBuilder()
+
+            while (true) {
+                val line = input.readLine() ?: break
+
+                android.util.Log.i("ESP_DISC_RX", "[$line]")
+
+                builder.append(line)
+
+                if (line.contains("END")) {
+                    break
+                }
+            }
+
+            socket.close()
+
+            val json =
+                builder
+                    .toString()
+                    .replace("ESP_DISCOVERED|", "")
+                    .replace("ESP_DISCOVERED", "")
+                    .replace("END", "")
+                    .trim()
+
+            android.util.Log.i("ESP_DISC_JSON", json)
+
+            if (!json.startsWith("[")) {
+                return devices
+            }
+
+            val arr = JSONArray(json)
+
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+
+                devices.add(
+                    DiscoveredDevice(
+                        ip = o.getString("ip"),
+                        type = o.getString("type"),
+                        name = o.optString("name", "UNKNOWN"),
+                        port = o.optInt("port", 9001),
+                        fw = o.optString("fw", ""),
+                        raw = o.toString()
+                    )
+                )
+            }
+
+        } catch (e: Exception) {
+            android.util.Log.e("ESP_DISC", "Failed: ${e.message}", e)
+        }
+
+        return devices
     }
 
     private fun discoverTuyaDevices(): ArrayList<DiscoveredDevice> {
@@ -606,7 +814,7 @@ class SetupActivity : AppCompatActivity() {
 
     private fun readDevicesFile(ip: String): String {
         val socket = Socket(ip, 9000)
-        socket.soTimeout = 10000
+        socket.soTimeout =  120000
 
         val out = PrintWriter(socket.getOutputStream(), true)
         val input = BufferedReader(InputStreamReader(socket.inputStream))
@@ -654,13 +862,18 @@ class SetupActivity : AppCompatActivity() {
                     fw = o.optString("fw"),
                     enabled = o.optBoolean("enabled", true),
                     deviceId = o.optString("device_id"),
-                    localKey = o.optString("local_key")
+                    localKey = o.optString("local_key"),
+                    assignedSwitch = o.optString(
+                        "assignedSwitch",
+                        o.optString("assigned_switch", "")
+                    )
                 )
             )
         }
     }
 
     private fun renderCurrentDevices() {
+        powerWidgets.clear()
         deviceContainer.removeAllViews()
 
         val title = TextView(this)
@@ -687,6 +900,10 @@ class SetupActivity : AppCompatActivity() {
                 "${d.type}\n" +
                         "Controller: ${d.controller}\n" +
                         "Function: ${d.functionName}\n" +
+                        (if (d.assignedSwitch.isNotBlank())
+                            "Switch: ${d.assignedSwitch}\n"
+                        else
+                            "") +
                         "IP: ${d.ip}:${d.port}\n"
 
             if (d.type.equals("TUYA", true)) {
@@ -705,6 +922,18 @@ class SetupActivity : AppCompatActivity() {
             actions.orientation = LinearLayout.VERTICAL
             actions.gravity = android.view.Gravity.TOP
 
+            val powerSwitch = Switch(this)
+
+            powerWidgets.add(d to powerSwitch)
+            val actualOn = deviceIsOn(d)
+            powerSwitch.text = if (actualOn) "ON" else "OFF"
+            powerSwitch.isChecked = actualOn
+
+            powerSwitch.setOnCheckedChangeListener { _, isChecked ->
+                powerSwitch.text = if (isChecked) "ON" else "OFF"
+                sendDeviceCommand(d, isChecked, powerSwitch)
+            }
+
             val edit = ImageButton(this)
             edit.setImageResource(android.R.drawable.ic_menu_edit)
             edit.background = null
@@ -713,7 +942,7 @@ class SetupActivity : AppCompatActivity() {
             }
 
             val delete = ImageButton(this)
-            delete.setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+            delete.setImageResource(R.drawable.ic_delete)
             delete.background = null
             delete.setOnClickListener {
                 savedDevices.removeAt(index)
@@ -731,9 +960,22 @@ class SetupActivity : AppCompatActivity() {
                 renderCurrentDevices()
             }
 
-            actions.addView(edit)
-            actions.addView(delete)
+            actions.addView(powerSwitch)
 
+            val buttonRow = LinearLayout(this)
+            buttonRow.orientation = LinearLayout.HORIZONTAL
+            buttonRow.gravity = android.view.Gravity.CENTER
+
+            edit.setPadding(5, 5, 5, 5)
+            delete.layoutParams = LinearLayout.LayoutParams(
+                50,
+                50
+            )
+
+            buttonRow.addView(edit)
+            buttonRow.addView(delete)
+
+            actions.addView(buttonRow)
             row.addView(
                 left,
                 LinearLayout.LayoutParams(
@@ -782,16 +1024,41 @@ class SetupActivity : AppCompatActivity() {
         editName.setText(d.functionName)
         deviceContainer.addView(editName)
 
+        val assignmentLabel = TextView(this)
+        assignmentLabel.text = "Switch assignment"
+        deviceContainer.addView(assignmentLabel)
+
+        val switchList = arrayOf(
+            "Unassigned", "Main Controller", "Geyser 1", "Geyser 2",
+            "Pool Pump", "Load 1", "Load 2", "Load 3", "Spare"
+        )
+        val assignmentSpinner = Spinner(this)
+        assignmentSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            switchList
+        )
+        val currentSelection = switchList.indexOfFirst {
+            it.equals(d.assignedSwitch, ignoreCase = true)
+        }
+        assignmentSpinner.setSelection(if (currentSelection >= 0) currentSelection else 0)
+        deviceContainer.addView(assignmentSpinner)
+
         val save = Button(this)
         save.text = "SAVE"
 
         save.setOnClickListener {
             savedDevices[index] =
                 savedDevices[index].copy(
-                    functionName = editName.text.toString().trim()
+                    functionName = editName.text.toString().trim(),
+                    assignedSwitch = assignmentSpinner.selectedItem.toString()
                 )
 
             val root = buildDevicesJson()
+
+            openFileOutput("DEVICES.JSN", MODE_PRIVATE).use {
+                it.write(root.toString(4).toByteArray())
+            }
 
             if (masterIp.isNotEmpty()) {
                 MasterSync.syncToMaster(
@@ -974,8 +1241,6 @@ class SetupActivity : AppCompatActivity() {
             val controller =
                 if (d.type.equals("ESP32", true)) "master" else "slave"
 
-            val existingAssignedSwitch = findExistingAssignment(d)
-
             val preservedAssignment =
                 if (assignedSwitch.isBlank())
                     findExistingAssignment(d)
@@ -993,7 +1258,7 @@ class SetupActivity : AppCompatActivity() {
                     enabled = true,
                     deviceId = d.deviceId,
                     localKey = d.localKey,
-                    assignedSwitch = existingAssignedSwitch
+                    assignedSwitch = preservedAssignment
                 )
             )
 
@@ -1141,6 +1406,258 @@ class SetupActivity : AppCompatActivity() {
         renderCurrentDevices()
     }
 
+    private fun deviceIsOn(device: DeviceEntry): Boolean {
+
+        if (latestStatus.isBlank()) {
+            return device.enabled
+        }
+
+        val parts =
+            latestStatus
+                .trim()
+                .uppercase()
+                .split('|')
+
+        val role =
+            device.assignedSwitch
+                .ifBlank { device.functionName }
+                .trim()
+                .uppercase()
+
+        return when {
+
+            role.contains("GEYSER 1") ->
+                parts.contains("ON1")
+
+            role.contains("GEYSER 2") ->
+                parts.contains("ON2")
+
+            role.contains("POOL") ->
+                parts.contains("ON3")
+
+            role.contains("LOAD 1") ->
+                parts.contains("ON4")
+
+            role.contains("LOAD 2") ->
+                parts.contains("ON5")
+
+            role.contains("LOAD 3") ->
+                parts.contains("ON6")
+
+            device.type.equals("ESP8266", true) ->
+                parts.contains("ON1")
+
+            device.type.equals("TUYA", true) ->
+                parts.contains("ON2")
+
+            else ->
+                device.enabled
+        }
+    }
+
+    private fun commandForDevice(device: DeviceEntry, turnOn: Boolean): String {
+
+        val role =
+            device.assignedSwitch
+                .ifBlank { device.functionName }
+                .trim()
+                .uppercase()
+
+        return when {
+
+            role.contains("GEYSER 1") ->
+                if (turnOn) "ON1" else "OFF1"
+
+            role.contains("GEYSER 2") ->
+                if (turnOn) "ON2" else "OFF2"
+
+            role.contains("POOL") ->
+                if (turnOn) "ON3" else "OFF3"
+
+            role.contains("LOAD 1") ->
+                if (turnOn) "ON4" else "OFF4"
+
+            role.contains("LOAD 2") ->
+                if (turnOn) "ON5" else "OFF5"
+
+            role.contains("LOAD 3") ->
+                if (turnOn) "ON6" else "OFF6"
+
+            device.type.equals("ESP8266", true) ->
+                if (turnOn) "ON1" else "OFF1"
+
+            device.type.equals("TUYA", true) ->
+                if (turnOn) "ON2" else "OFF2"
+
+            else -> ""
+        }
+    }
+
+    private fun sendDeviceCommand(
+        device: DeviceEntry,
+        turnOn: Boolean,
+        powerSwitch: Switch
+    ) {
+
+        val cmd =
+            commandForDevice(
+                device,
+                turnOn
+            )
+
+        if (cmd.isBlank()) {
+            Toast.makeText(
+                this,
+                "No switch command assigned for ${device.type}",
+                Toast.LENGTH_SHORT
+            ).show()
+
+            powerSwitch.setOnCheckedChangeListener(null)
+            powerSwitch.isChecked = !turnOn
+            powerSwitch.text = if (!turnOn) "ON" else "OFF"
+            powerSwitch.setOnCheckedChangeListener { _, isChecked ->
+                powerSwitch.text = if (isChecked) "ON" else "OFF"
+                sendDeviceCommand(device, isChecked, powerSwitch)
+            }
+
+            return
+        }
+
+        Thread {
+            try {
+
+                val host =
+                    if (masterIp.isNotEmpty())
+                        masterIp
+                    else
+                        remoteMasterIp
+
+                val socket =
+                    Socket(
+                        host,
+                        9000
+                    )
+
+                socket.soTimeout = 5000
+
+                val out =
+                    PrintWriter(
+                        socket.getOutputStream(),
+                        true
+                    )
+
+                val input =
+                    BufferedReader(
+                        InputStreamReader(
+                            socket.inputStream
+                        )
+                    )
+
+                android.util.Log.i(
+                    "SETUP_CMD",
+                    "Sending $cmd to $host:9000"
+                )
+
+                out.println(cmd)
+                out.flush()
+
+                val reply = input.readLine().orEmpty().trim()
+                socket.close()
+
+                val ok = reply == "OK|$cmd"
+
+                if (ok) {
+
+                    val idx = savedDevices.indexOf(device)
+
+                    if (idx >= 0) {
+                        savedDevices[idx] =
+                            savedDevices[idx].copy(
+                                enabled = turnOn
+                            )
+                    }
+
+                    runOnUiThread {
+                        powerSwitch.setOnCheckedChangeListener(null)
+                        powerSwitch.isChecked = turnOn
+                        powerSwitch.text = if (turnOn) "ON" else "OFF"
+
+                        powerSwitch.setOnCheckedChangeListener { _, isChecked ->
+                            powerSwitch.text = if (isChecked) "ON" else "OFF"
+                            sendDeviceCommand(device, isChecked, powerSwitch)
+                        }
+
+                        Toast.makeText(
+                            this,
+                            "${device.functionName}: ${if (turnOn) "ON" else "OFF"}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+
+                    Thread {
+                        try {
+                            Thread.sleep(2500)
+
+                            val freshStatus = readMasterStatus()
+
+                            if (freshStatus.isNotBlank()) {
+
+                                latestStatus = freshStatus
+
+                                runOnUiThread {
+                                    renderCurrentDevices()
+                                }
+                            }
+
+                        } catch (_: Exception) {
+                        }
+                    }.start()
+                } else {
+
+                    runOnUiThread {
+                        powerSwitch.setOnCheckedChangeListener(null)
+                        powerSwitch.isChecked = !turnOn
+                        powerSwitch.text = if (!turnOn) "ON" else "OFF"
+                        powerSwitch.setOnCheckedChangeListener { _, isChecked ->
+                            powerSwitch.text = if (isChecked) "ON" else "OFF"
+                            sendDeviceCommand(device, isChecked, powerSwitch)
+                        }
+
+                        Toast.makeText(
+                            this,
+                            "Command failed: $reply",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+
+            } catch (e: Exception) {
+
+                android.util.Log.e(
+                    "SETUP_CMD",
+                    "Failed: ${e.message}",
+                    e
+                )
+
+                runOnUiThread {
+                    powerSwitch.setOnCheckedChangeListener(null)
+                    powerSwitch.isChecked = !turnOn
+                    powerSwitch.text = if (!turnOn) "ON" else "OFF"
+                    powerSwitch.setOnCheckedChangeListener { _, isChecked ->
+                        powerSwitch.text = if (isChecked) "ON" else "OFF"
+                        sendDeviceCommand(device, isChecked, powerSwitch)
+                    }
+
+                    Toast.makeText(
+                        this,
+                        "Failed: ${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
     private fun parseDiscoveryReply(reply: String): Map<String, String> {
         val map = HashMap<String, String>()
 
@@ -1179,5 +1696,36 @@ class SetupActivity : AppCompatActivity() {
         tv.setPadding(0, 16, 0, 16)
 
         deviceContainer.addView(tv)
+    }
+
+    private fun readMasterStatus(): String {
+        return try {
+            val host = if (masterIp.isNotEmpty()) masterIp else remoteMasterIp
+
+            val socket = Socket()
+            socket.soTimeout = 5000
+            socket.connect(java.net.InetSocketAddress(host, 9000), 3000)
+
+            val out = PrintWriter(socket.getOutputStream(), true)
+            val input = BufferedReader(InputStreamReader(socket.inputStream))
+
+            out.println("STATUS")
+            out.flush()
+
+            val reply = input.readLine() ?: ""
+
+            socket.close()
+
+            android.util.Log.i(
+                "SETUP_STATUS",
+                "STATUS=[$reply]"
+            )
+
+            reply.trim()
+
+        } catch (e: Exception) {
+            android.util.Log.e("SETUP_STATUS", "Failed: ${e.message}")
+            ""
+        }
     }
 }

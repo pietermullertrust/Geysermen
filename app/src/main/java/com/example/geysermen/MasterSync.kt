@@ -20,7 +20,7 @@ object MasterSync {
         Thread {
             try {
                 val socket = Socket(masterIp, PORT)
-                socket.soTimeout = 10000
+                socket.soTimeout =  120000
 
                 val out = PrintWriter(
                     socket.getOutputStream(),
