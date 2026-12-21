@@ -5,6 +5,11 @@ import android.view.Menu
 import android.view.MenuItem
 //import android.view.View
 import androidx.appcompat.widget.Toolbar
+import androidx.appcompat.app.AlertDialog
+import android.content.DialogInterface
+import android.text.InputType
+import android.widget.EditText
+import java.util.concurrent.atomic.AtomicBoolean
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,9 +32,6 @@ import java.io.OutputStream
 import java.io.PrintWriter
 import java.io.IOException
 import java.util.TreeMap
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -44,10 +46,6 @@ import androidx.core.app.NotificationManagerCompat
 
 class MainActivity : AppCompatActivity() {
 
-    // --- Discovery config (match your ESP firmware) ---
-    private val discoveryPort = 10200
-    private val discoveryMagic = "DISCOVER_ESP"
-    private val desiredDeviceId: String? = "GEYSERMAN-MASTER" // set to null to accept first device
     private lateinit var cacheProgressBar: ProgressBar
 
     // --- Your TCP/Alert service port on the ESP ---
@@ -58,9 +56,12 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var alertListenerRunning = false
     @Volatile private var pollRunning = false
     private val REQ_POST_NOTIFICATIONS = 1001
+    private val masterConnectionMenuId = 0x6D01
+    private val connectedServicesStarted = AtomicBoolean(false)
 
-    // Will be updated by discovery / prefs
-    private var masterIP: String = "154.66.153.194"
+    // Shared with WatchdogService; updated automatically on rediscovery.
+    private val masterIP: String
+        get() = MasterDiscovery.host.orEmpty()
 
     private lateinit var layout: ConstraintLayout
 
@@ -176,7 +177,7 @@ class MainActivity : AppCompatActivity() {
             while (alertListenerRunning) {
                 try {
                     val socket = Socket()
-                    socket.connect(InetSocketAddress(masterIP, alertPort), 5000)
+                    socket.connect(InetSocketAddress(MasterDiscovery.requireHost(this), alertPort), 5000)
 
                     val reader = socket.getInputStream().bufferedReader()
 
@@ -521,20 +522,12 @@ class MainActivity : AppCompatActivity() {
         val lastTimestamp = getLastCachedTimestamp()
         Log.d("CACHE", "Loaded ${cachedLines.size} cached log lines, last timestamp: $lastTimestamp")
 
-        // Select the correct master endpoint BEFORE starting cache sync,
-        // watchdog or STATUS polling.  On the home LAN we use the ESP32's
-        // local 10.0.0.x address.  Away from home we fall back to the
-        // public Internet address and the router's port forwarding.
-        Thread {
-            // Select the working endpoint before starting any network work.
-            autoDiscover()
-            Log.i("MainActivity", "Master selected: $masterIP:$port")
-
-            // All three now use the same selected endpoint.
-            startWatchdogService()
-            createLogFileIfNeeded()
-            runOnUiThread { startPolling() }
-        }.start()
+        // STATUS polling performs discovery/reconnection on its worker thread.
+        // Start the cache and watchdog only after a genuine master STATUS reply.
+        // If the app starts offline, polling keeps retrying; a later successful
+        // connection (including a manual IP) starts those services.
+        postDebug("Connecting to master...")
+        startPolling()
     }
 
     override fun onDestroy() {
@@ -544,13 +537,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreateOptionsMenu(menu: Menu?): Boolean {
-        println("DEBUG: onCreateOptionsMenu CALLED")
         menuInflater.inflate(R.menu.main_menu, menu)
+
+        menu?.add(Menu.NONE, masterConnectionMenuId, Menu.NONE, "Master connection")
+            ?.setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
+
+        // Change the overflow menu icon to white
+        val toolbar = findViewById<Toolbar>(R.id.mainToolbar)
+
+        toolbar.post {
+            toolbar.overflowIcon?.let { drawable ->
+                val icon = drawable.mutate()
+                icon.setTint(android.graphics.Color.WHITE)
+                toolbar.overflowIcon = icon
+            }
+        }
+
         return true
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
+            masterConnectionMenuId -> {
+                showMasterConnectionDialog()
+                true
+            }
             R.id.action_setup -> {
                 startActivity(Intent(this, SetupActivity::class.java))
                 true
@@ -559,154 +570,89 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ----------------- Discovery -----------------
+    // ----------------- Master connection -----------------
+    private fun showMasterConnectionDialog() {
+        val existing = MasterDiscovery.manualHost(this)
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            hint = "Private IPv4 address"
+            setText(existing ?: MasterDiscovery.host.orEmpty())
+        }
 
-    //private fun autoDiscover() {
-    //    val prefs = getSharedPreferences("geysermen", MODE_PRIVATE)
-    //    val lastIp = prefs.getString("last_master_ip", null)
-
-    // 1) UDP broadcast (fast, ~1–1.5s window)
-    //    val found = discover(windowMs = 1500L)
-
-    //    val chosen = when {
-    //        desiredDeviceId != null ->
-    //            found.firstOrNull { it.deviceId?.equals(desiredDeviceId, ignoreCase = true) == true }
-    //        else ->
-    //            found.firstOrNull()
-    //    }
-
-    //    masterIP = when {
-    //        chosen != null -> {
-    //            val ip = chosen.ip
-    //            prefs.edit().putString("last_master_ip", ip).apply()
-    //            postDebug("✅ Discovered: ${chosen.deviceId ?: chosen.model} @ $ip:${chosen.port}")
-    //            ip
-    //        }
-    //        lastIp != null -> {
-    //            postDebug("ℹ️ Using last-known IP: $lastIp")
-    //            lastIp
-    //        }
-    //        else -> {
-    //            postDebug("⚠️ Discovery failed — using default $masterIP")
-    //            masterIP // keep default
-    //        }
-    //    }
-    //}
-
-    private fun canReachMaster(ip: String, timeoutMs: Int = 1500): Boolean {
-        if (ip.isBlank()) return false
-        return try {
-            Socket().use { socket ->
-                socket.soTimeout = timeoutMs
-                socket.connect(InetSocketAddress(ip, port), timeoutMs)
-                val os = socket.getOutputStream()
-                os.write("STATUS\n".toByteArray())
-                os.flush()
-                val reply = socket.getInputStream().bufferedReader().readLine()?.trim().orEmpty()
-                reply.startsWith("STATUS|")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Master connection")
+            .setMessage(
+                "Current mode: ${if (existing == null) "Automatic" else "Manual TCP"}\n" +
+                    "Enter the ESP32 master IP on TCP port 9000. Test and save verifies " +
+                    "the master before saving. Automatic restores LAN discovery."
+            )
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Automatic") { _, _ ->
+                Thread {
+                    MasterDiscovery.clearManualHost(applicationContext)
+                    postDebug("Automatic master discovery enabled")
+                }.start()
             }
-        } catch (e: Exception) {
-            Log.d("DISCOVERY", "Probe failed for $ip: ${e.message}")
-            false
-        }
-    }
+            .setPositiveButton("Test and save", null)
+            .create()
 
-    private fun autoDiscover() {
-        val prefs = getSharedPreferences("geysermen", MODE_PRIVATE)
-        val publicIp = "154.66.153.194"
-
-        // 1) First probe the known master LAN address directly.
-        // Huawei/Android can suppress UDP broadcast discovery, but direct TCP still works.
-        val knownLanIp = "10.0.0.23"
-        if (canReachMaster(knownLanIp, 2000)) {
-            masterIP = knownLanIp
-            prefs.edit()
-                .putString("last_lan_master_ip", masterIP)
-                .putString("last_master_ip", masterIP)
-                .apply()
-            Log.i("DISCOVERY", "Using known LOCAL master $masterIP:$port")
-            postDebug("🏠 Using local master: $masterIP:$port")
-            return
-        }
-
-        // Then try the last LAN address that previously answered STATUS.
-        val rememberedLanIp = prefs.getString("last_lan_master_ip", null)
-        if (!rememberedLanIp.isNullOrBlank() &&
-            rememberedLanIp != publicIp &&
-            rememberedLanIp != knownLanIp &&
-            canReachMaster(rememberedLanIp, 1500)
-        ) {
-            masterIP = rememberedLanIp
-            prefs.edit().putString("last_master_ip", masterIP).apply()
-            Log.i("DISCOVERY", "Using remembered LOCAL master $masterIP:$port")
-            postDebug("🏠 Using local master: $masterIP:$port")
-            return
-        }
-
-        // 2) Try UDP discovery, but verify the result with a real STATUS request.
-        postDebug("🔍 Looking for GEYSERMAN-MASTER on local network...")
-        val found = discover(windowMs = 2500L)
-        val candidates = if (desiredDeviceId != null) {
-            found.filter { it.deviceId?.equals(desiredDeviceId, ignoreCase = true) == true }
-        } else found
-
-        val chosen = candidates.firstOrNull { canReachMaster(it.ip) }
-        if (chosen != null) {
-            masterIP = chosen.ip
-            prefs.edit()
-                .putString("last_lan_master_ip", masterIP)
-                .putString("last_master_ip", masterIP)
-                .apply()
-            Log.i("DISCOVERY", "Using discovered LOCAL master $masterIP:${chosen.port}")
-            postDebug("🏠 GEYSERMAN-MASTER found locally: $masterIP:${chosen.port}")
-            return
-        }
-
-        // 3) Local access unavailable: use public address.
-        masterIP = publicIp
-        prefs.edit().putString("last_master_ip", masterIP).apply()
-        Log.i("DISCOVERY", "Using REMOTE master $masterIP:$port")
-        postDebug("🌍 Local master unavailable - using Internet IP: $masterIP:$port")
-    }
-
-    private fun discover(windowMs: Long = 1200L): List<EspDevice> {
-        val found = mutableListOf<EspDevice>()
-        var socket: DatagramSocket? = null
-
-        try {
-            socket = DatagramSocket(null).apply {
-                reuseAddress = true
-                soTimeout = 250
-                bind(InetSocketAddress(0))
+        dialog.show()
+        val save = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+        val automatic = dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+        val cancel = dialog.getButton(DialogInterface.BUTTON_NEGATIVE)
+        save.setOnClickListener {
+            val ip = input.text.toString().trim()
+            if (!MasterDiscovery.isPrivateIpv4(ip)) {
+                input.error = "Enter a valid private IPv4 address"
+                return@setOnClickListener
             }
 
-            val broadcast = InetAddress.getByName("255.255.255.255")
-            val out = DatagramPacket(discoveryMagic.toByteArray(), discoveryMagic.length, broadcast, discoveryPort)
-            socket.send(out)
-
-            val start = System.currentTimeMillis()
-            val buf = ByteArray(512)
-
-            while (System.currentTimeMillis() - start < windowMs) {
-                val inPkt = DatagramPacket(buf, buf.size)
-                try {
-                    socket.receive(inPkt)
-                    val s = String(inPkt.data, 0, inPkt.length).trim()
-                    parseReply(s)?.let { dev ->
-                        val ip = if (dev.ip.isBlank()) inPkt.address.hostAddress else dev.ip
-                        found.add(dev.copy(ip = ip))
-                    }
-                } catch (_: SocketTimeoutException) {
-                    // keep listening until window expires
+            input.isEnabled = false
+            save.isEnabled = false
+            automatic.isEnabled = false
+            cancel.isEnabled = false
+            dialog.setCancelable(false)
+            dialog.setCanceledOnTouchOutside(false)
+            save.text = "Testing..."
+            Thread {
+                val ok = try {
+                    MasterDiscovery.setManualHost(applicationContext, ip)
+                } catch (e: Exception) {
+                    Log.e("MainActivity", "Manual master configuration failed", e)
+                    false
                 }
-            }
-        } catch (e: Exception) {
-            postDebug("❌ Discovery error: ${e.message}")
-        } finally {
-            try { socket?.close() } catch (_: Exception) {}
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                        if (ok) {
+                            dialog.dismiss()
+                            postDebug("Master verified: $ip:$port")
+                        } else {
+                            input.isEnabled = true
+                            save.isEnabled = true
+                            automatic.isEnabled = true
+                            cancel.isEnabled = true
+                            dialog.setCancelable(true)
+                            dialog.setCanceledOnTouchOutside(true)
+                            save.text = "Test and save"
+                            input.error = "No valid master STATUS reply from $ip"
+                        }
+                    }
+                }
+            }.start()
         }
+    }
 
-        return found
+    private fun startConnectedServices() {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed &&
+                connectedServicesStarted.compareAndSet(false, true)) {
+                Log.i("MainActivity", "Master verified: $masterIP:$port")
+                createLogFileIfNeeded()
+                startWatchdogService()
+            }
+        }
     }
 
     private fun showCacheProgressIndeterminate(message: String) {
@@ -741,34 +687,6 @@ class MainActivity : AppCompatActivity() {
                 txtDebug.text = message
             }
         }
-    }
-
-    private fun parseReply(s: String): EspDevice? {
-        // Accept either:
-        //  A) "ESP32,device_id=GEYSERMAN-MASTER,ip=10.0.0.23,port=9000"
-        //  B) "ESP32,10.0.0.23,9000"
-        val parts = s.split(',').map { it.trim() }
-        if (parts.isEmpty()) return null
-
-        val model = parts.firstOrNull()?.uppercase() ?: "ESP32"
-        var ip = ""
-        var portLocal = port // default to your TCP port
-        var deviceId: String? = null
-        var role: String? = null
-
-        for (p in parts.drop(1)) {
-            when {
-                p.startsWith("ip=") -> ip = p.substringAfter("ip=").trim()
-                p.startsWith("port=") -> portLocal = p.substringAfter("port=").trim().toIntOrNull() ?: portLocal
-                p.startsWith("device_id=") -> deviceId = p.substringAfter("device_id=").trim()
-                p.startsWith("role=") -> role = p.substringAfter("role=").trim()
-                // minimal CSV fallback
-                ip.isBlank() && Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(p) -> ip = p
-                p.toIntOrNull() != null -> portLocal = p.toInt()
-            }
-        }
-
-        return if (ip.isNotBlank()) EspDevice(ip, portLocal, model, deviceId, role) else null
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -844,13 +762,16 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetTextI18n")
     private fun fetchStatus() {
         if (pvSyncRunning) return
+        var attemptedHost: String? = null
         try {
+            val endpoint = MasterDiscovery.requireHost(this)
+            attemptedHost = endpoint
             Socket().use { socket ->
-                socket.soTimeout = 120000
-                socket.connect(InetSocketAddress(masterIP, port), 2000)
+                socket.soTimeout = 5000
+                socket.connect(InetSocketAddress(endpoint, port), 2000)
 
                 val os = socket.getOutputStream()
-                os.write("STATUS\n".toByteArray())
+                os.write("STATUS\r\n".toByteArray(Charsets.UTF_8))
                 os.flush()
 
                 val response = socket
@@ -861,6 +782,7 @@ class MainActivity : AppCompatActivity() {
                     ?: ""
 
                 if (response.isEmpty()) {
+                    MasterDiscovery.resolve(this, attemptedHost)
                     runOnUiThread {
                         txtDebug.text = "⚠️ Empty STATUS response"
                     }
@@ -889,8 +811,12 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
 
+                if (!MasterDiscovery.isMasterStatus(response)) {
+                    throw IOException("Invalid master STATUS response")
+                }
+
                 // Expected format:
-                // STATUS|ON1|OFF2|BAT=2955,SOC=97,PV=1540,...
+                // STATUS|OFF1|OFF2|OFF3|OFF4|OFF5|OFF6|BAT=...,SOC=...,PV=...
                 val cleanResponse = if (response.startsWith("STATUS|")) {
                     val parts = response.split('|')
                     val firstData = parts.indexOfFirst { it.contains("=") }
@@ -964,7 +890,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // The STATUS socket is closed before PV-log sync starts.
+            startConnectedServices()
         } catch (e: Exception) {
+            if (attemptedHost != null) MasterDiscovery.resolve(this, attemptedHost)
             runOnUiThread {
                 txtDebug.text = "⚠️ STATUS fetch failed: ${e.message} (IP=$masterIP)"
             }
@@ -1108,7 +1037,7 @@ class MainActivity : AppCompatActivity() {
                         socket.tcpNoDelay = true
 
                         socket.connect(
-                            InetSocketAddress(masterIP, port),
+                            InetSocketAddress(MasterDiscovery.requireHost(this), port),
                             5000
                         )
 
@@ -1280,7 +1209,7 @@ class MainActivity : AppCompatActivity() {
 
                 Socket().use { socket ->
                     socket.soTimeout = 3000
-                    socket.connect(InetSocketAddress(masterIP, port), 2000)
+                    socket.connect(InetSocketAddress(MasterDiscovery.requireHost(this), port), 2000)
 
                     val os: OutputStream = socket.getOutputStream()
                     os.write(cmd.toByteArray())

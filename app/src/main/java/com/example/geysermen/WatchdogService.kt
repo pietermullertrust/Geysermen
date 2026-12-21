@@ -42,7 +42,10 @@ class WatchdogService : Service() {
     private val alarmPrefsName = "geyser_temperature_alarms"
     private val alarmHysteresisC = 2.0f
 
-    private var masterIP: String = "154.66.153.194"
+    private val masterIP: String
+        get() = MasterDiscovery.host.orEmpty()
+
+    @Volatile private var activeAlertSocket: Socket? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -52,8 +55,8 @@ class WatchdogService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        masterIP = intent?.getStringExtra("MASTER_IP") ?: "154.66.153.194"
-        Log.d(TAG, "Service started with MASTER_IP=$masterIP")
+        // The shared resolver also works after START_STICKY restarts without an Intent.
+        Log.d(TAG, "Service started; current master=$masterIP")
 
         if (!alertListenerRunning) {
             startAlertListener()
@@ -69,6 +72,7 @@ class WatchdogService : Service() {
     override fun onDestroy() {
         alertListenerRunning = false
         temperatureMonitorRunning = false
+        try { activeAlertSocket?.close() } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -82,15 +86,20 @@ class WatchdogService : Service() {
             while (alertListenerRunning) {
                 var socket: Socket? = null
                 var reader: BufferedReader? = null
+                var attemptedHost: String? = null
 
                 try {
-                    Log.d(TAG, "Connecting to $masterIP:$alertPort")
+                    val endpoint = MasterDiscovery.requireHost(this)
+                    attemptedHost = endpoint
+                    Log.d(TAG, "Connecting to $endpoint:$alertPort")
 
                     socket = Socket()
+                    activeAlertSocket = socket
+                    if (!alertListenerRunning) break
                     socket.keepAlive = true
-                    // No read timeout: silence is not a failure. KEEPALIVE/alerts can arrive at any time.
-                    socket.soTimeout = 0
-                    socket.connect(InetSocketAddress(masterIP, alertPort), 5000)
+                    // Firmware sends KEEPALIVE every 5 seconds.
+                    socket.soTimeout = 20000
+                    socket.connect(InetSocketAddress(endpoint, alertPort), 5000)
 
                     Log.d(TAG, "Connected to alert server")
 
@@ -105,6 +114,10 @@ class WatchdogService : Service() {
                             break
                         }
 
+                        if (MasterDiscovery.host != endpoint) {
+                            Log.i(TAG, "Master changed; reconnecting alert socket")
+                            break
+                        }
                         Log.d(TAG, "Received line: $line")
 
                         if (line.startsWith("ALERT_SERVER_CONNECTED")) {
@@ -119,15 +132,17 @@ class WatchdogService : Service() {
                         Log.d(TAG, "Received raw: $line")
                     }
                 } catch (e: java.net.SocketTimeoutException) {
-                    Log.w(TAG, "Unexpected alert socket read timeout - reconnecting")
+                    Log.w(TAG, "Alert heartbeat timeout - rediscovering master")
                 } catch (e: Exception) {
                     Log.e(TAG, "Alert listener error: ${e.message}", e)
                 } finally {
-                    try { reader?.close() } catch (_: Exception) {}
                     try { socket?.close() } catch (_: Exception) {}
+                    try { reader?.close() } catch (_: Exception) {}
+                    activeAlertSocket = null
                 }
 
                 if (alertListenerRunning) {
+                    MasterDiscovery.resolve(this, attemptedHost)
                     Log.d(TAG, "Reconnecting alert socket in 5 seconds...")
                     try { Thread.sleep(5000) } catch (_: InterruptedException) {}
                 }
@@ -160,10 +175,13 @@ class WatchdogService : Service() {
     }
 
     private fun readMasterStatus(): String {
+        var attemptedHost: String? = null
         return try {
+            val endpoint = MasterDiscovery.requireHost(this)
+            attemptedHost = endpoint
             Socket().use { socket ->
                 socket.soTimeout = 5000
-                socket.connect(InetSocketAddress(masterIP, statusPort), 3000)
+                socket.connect(InetSocketAddress(endpoint, statusPort), 3000)
 
                 val writer = java.io.PrintWriter(socket.getOutputStream(), true)
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
@@ -171,10 +189,15 @@ class WatchdogService : Service() {
                 writer.println("STATUS")
                 writer.flush()
 
-                reader.readLine()?.trim().orEmpty()
+                reader.readLine()?.trim().orEmpty().also {
+                    if (it.isBlank() && temperatureMonitorRunning) {
+                        MasterDiscovery.resolve(this, attemptedHost)
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.d(TAG, "STATUS read failed from $masterIP:$statusPort: ${e.message}")
+            if (temperatureMonitorRunning) MasterDiscovery.resolve(this, attemptedHost)
             ""
         }
     }
@@ -265,7 +288,14 @@ class WatchdogService : Service() {
             val event = p[4]
             val count = p[5]
 
-            val title = if (type == "ALERT") "Watchdog Alert" else "Watchdog Recovery"
+            val title = when (type.uppercase()) {
+                "CRITICAL" -> "Critical Watchdog Alert"
+                "MAJOR" -> "Major Watchdog Alert"
+                "MINOR" -> "Minor Watchdog Alert"
+                "ALERT", "ERROR" -> "Watchdog Alert"
+                "OK", "RECOVERY" -> "Watchdog Recovery"
+                else -> "Watchdog Notification"
+            }
             val body = "$device ($ip) - $event"
 
             showNotification(title, body)
